@@ -86,6 +86,16 @@ case "$1" in
   show)     cat "$BD_SHOW_JSON"; exit 0 ;;
   children) [[ -n "${BD_CHILDREN_JSON:-}" ]] && cat "$BD_CHILDREN_JSON" || printf '[]\n'; exit 0 ;;
   create)   printf 'PP-lt12.99\n'; exit 0 ;;
+  comments)
+    [[ "$2" == "add" ]] && exit 0
+    [[ -n "${BD_COMMENTS_RC:-}" && "${BD_COMMENTS_RC}" != "0" ]] && exit "$BD_COMMENTS_RC"
+    if [[ -n "${BD_COMMENTS_DIR:-}" && -f "${BD_COMMENTS_DIR}/$2.json" ]]; then
+      cat "${BD_COMMENTS_DIR}/$2.json"
+    else
+      printf '[]\n'
+    fi
+    exit 0
+    ;;
 esac
 exit 0
 """
@@ -232,3 +242,258 @@ def test_rotation_server_mode_self_heals_missing_daily(repo: Path) -> None:
     rc, _out, _err, log = run_rotate(repo, {"BD_CHILDREN_JSON": str(empty)})
     assert rc == 0
     assert _created(log), "a missing daily must be (re)created by rotation"
+
+
+# --- stale session-name pruning (§8.4) -------------------------------------
+
+
+def _names_path(repo: Path) -> Path:
+    return repo / ".agents" / "huddle" / "session-names.json"
+
+
+def _day_offset(days: int) -> str:
+    return (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+
+
+def test_rotation_prunes_stale_session_names_and_keeps_active(repo: Path) -> None:
+    # Active sessions matched across live comments on OLD_TODAY, \u2014-escaped
+    # archived JSON notes on a closed daily, and an in-window monthly summary
+    # must survive; entries seen only >14d ago or matching only a prefix must
+    # be evicted. Phase A stdout must remain strictly key=value lines.
+    names = {
+        "sid-live": "Antigravity-LiveToday",
+        "sid-short": "Spinner",
+        "sid-monthly": "Codex-MonthlyOnly",
+        "sid-stale": "Claude-TooOld",
+        "sid-prefix": "Claude-Test",
+        "sid-prefix2": "Claude-Test2",
+    }
+    _names_path(repo).write_text(json.dumps(names))
+
+    comments_dir = repo / "comments"
+    comments_dir.mkdir()
+    (comments_dir / "PP-lt12.37.json").write_text(
+        json.dumps(
+            [
+                {"text": "Working on dashboard. —Antigravity-LiveToday"},
+                {"text": "Wrapping up tests. —Claude-Test2"},
+            ]
+        )
+    )
+    (comments_dir / "PP-lt12.99.json").write_text("[]")
+
+    # Archived notes serialized with default ensure_ascii=True so em-dash is \u2014.
+    archived_notes = json.dumps(
+        [{"author": "tim", "text": "Fixed spinner bug. —Claude-Spinner"}],
+        ensure_ascii=True,
+    )
+    children = repo / "children.json"
+    children.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "PP-lt12.99",
+                    "title": f"Huddle daily {_TODAY}",
+                    "status": "open",
+                    "description": "",
+                    "notes": "",
+                },
+                {
+                    "id": "PP-lt12.37",
+                    "title": f"Huddle daily {_YESTERDAY}",
+                    "status": "open",
+                    "description": "",
+                    "notes": "",
+                },
+                {
+                    "id": "PP-lt12.30",
+                    "title": f"Huddle daily {_day_offset(5)}",
+                    "status": "closed",
+                    "description": "Closed summary",
+                    "notes": archived_notes,
+                },
+                {
+                    "id": "PP-lt12.10",
+                    "title": f"Huddle daily {_day_offset(20)}",
+                    "status": "closed",
+                    "description": "Old day. —Claude-TooOld",
+                    "notes": json.dumps([{"text": "Old post. —Claude-TooOld"}]),
+                },
+                {
+                    "id": "PP-lt12.34",
+                    "title": f"Huddle monthly {_THIS_MONTH}",
+                    "status": "open",
+                    "description": "Rollup note —Codex-MonthlyOnly",
+                    "notes": "",
+                },
+            ]
+        )
+    )
+
+    rc, out, _err, _log = run_rotate(
+        repo,
+        {
+            "BD_CHILDREN_JSON": str(children),
+            "BD_COMMENTS_DIR": str(comments_dir),
+        },
+    )
+    assert rc == 0
+    # Stdout contract: only key=value handoff lines, no prune chatter.
+    assert all("=" in line for line in out.strip().splitlines())
+    assert "OLD_TODAY=PP-lt12.37" in out
+
+    remaining = json.loads(_names_path(repo).read_text())
+    assert remaining == {
+        "sid-live": "Antigravity-LiveToday",
+        "sid-short": "Spinner",
+        "sid-monthly": "Codex-MonthlyOnly",
+        "sid-prefix2": "Claude-Test2",
+    }
+    # No leftover temp files in state dir.
+    leftovers = list((repo / ".agents" / "huddle").glob("session-names.json.tmp.*"))
+    assert leftovers == []
+
+
+def test_rotation_prune_fails_safe_when_comments_fail(repo: Path) -> None:
+    # A failing `bd comments` call on an open daily must abort pruning without
+    # evicting any entries, and must NOT fail rotation itself.
+    names = {"sid-a": "Claude-Active", "sid-b": "Claude-Old"}
+    _names_path(repo).write_text(json.dumps(names))
+
+    children = repo / "children.json"
+    children.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "PP-lt12.37",
+                    "title": f"Huddle daily {_YESTERDAY}",
+                    "status": "open",
+                    "description": "",
+                    "notes": "",
+                }
+            ]
+        )
+    )
+
+    rc, _out, _err, _log = run_rotate(
+        repo,
+        {"BD_CHILDREN_JSON": str(children), "BD_COMMENTS_RC": "1"},
+    )
+    assert rc == 0, "prune errors must remain fail-open for rotation"
+    assert json.loads(_names_path(repo).read_text()) == names
+
+
+def test_rotation_prune_fails_safe_when_no_in_window_beads(repo: Path) -> None:
+    # If bd children returns no in-window beads, never wipe session-names.json.
+    names = {"sid-a": "Claude-Active"}
+    _names_path(repo).write_text(json.dumps(names))
+
+    empty = repo / "children.json"
+    empty.write_text("[]")
+    rc, _out, _err, _log = run_rotate(repo, {"BD_CHILDREN_JSON": str(empty)})
+    assert rc == 0
+    assert json.loads(_names_path(repo).read_text()) == names
+
+
+def test_rotation_prune_respects_custom_cutoff_days(repo: Path) -> None:
+    # Custom stale_name_cutoff_days=5 in root notes evicts a 7-day-old entry
+    # while keeping a 3-day-old entry.
+    custom_notes = json.loads(json.dumps(_ROOT_NOTES))
+    custom_notes["settings"]["stale_name_cutoff_days"] = 5
+    (repo / "root_show.json").write_text(
+        json.dumps([{"id": ROOT_ID, "notes": json.dumps(custom_notes)}])
+    )
+
+    names = {"sid-3d": "Claude-Recent", "sid-7d": "Claude-Expired"}
+    _names_path(repo).write_text(json.dumps(names))
+
+    children = repo / "children.json"
+    children.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "PP-lt12.35",
+                    "title": f"Huddle daily {_day_offset(3)}",
+                    "status": "closed",
+                    "description": "Recent —Claude-Recent",
+                    "notes": "[]",
+                },
+                {
+                    "id": "PP-lt12.25",
+                    "title": f"Huddle daily {_day_offset(7)}",
+                    "status": "closed",
+                    "description": "Expired —Claude-Expired",
+                    "notes": "[]",
+                },
+            ]
+        )
+    )
+
+    rc, _out, _err, _log = run_rotate(repo, {"BD_CHILDREN_JSON": str(children)})
+    assert rc == 0
+    assert json.loads(_names_path(repo).read_text()) == {"sid-3d": "Claude-Recent"}
+
+
+def test_rotation_noop_keeps_empty_stdout_and_still_prunes(repo: Path) -> None:
+    # When a peer already rotated (today_bead.date == TODAY), Phase A emits
+    # empty stdout (no-op signal) while still pruning machine-local stale names.
+    noop_notes = json.loads(json.dumps(_ROOT_NOTES))
+    noop_notes["today_bead"] = {"id": "PP-lt12.99", "date": _TODAY}
+    (repo / "root_show.json").write_text(
+        json.dumps([{"id": ROOT_ID, "notes": json.dumps(noop_notes)}])
+    )
+
+    names = {"sid-keep": "Claude-Keep", "sid-drop": "Claude-Drop"}
+    _names_path(repo).write_text(json.dumps(names))
+
+    comments_dir = repo / "comments"
+    comments_dir.mkdir()
+    (comments_dir / "PP-lt12.99.json").write_text(
+        json.dumps([{"text": "Kickoff —Claude-Keep"}])
+    )
+    children = repo / "children.json"
+    children.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "PP-lt12.99",
+                    "title": f"Huddle daily {_TODAY}",
+                    "status": "open",
+                    "description": "",
+                    "notes": "",
+                }
+            ]
+        )
+    )
+
+    rc, out, _err, _log = run_rotate(
+        repo,
+        {
+            "BD_CHILDREN_JSON": str(children),
+            "BD_COMMENTS_DIR": str(comments_dir),
+        },
+    )
+    assert rc == 0
+    assert out == "", "peer-already-rotated no-op must produce empty stdout"
+    assert json.loads(_names_path(repo).read_text()) == {"sid-keep": "Claude-Keep"}
+
+
+def test_rotate_script_is_directly_executable(repo: Path) -> None:
+    # SKILL.md invokes huddle-rotate.sh directly (no `bash` wrapper) so
+    # harness allowlists can approve the script path without approving generic
+    # `bash` or `python3`. Guard the executable bit against mode regressions.
+    assert os.access(ROTATE_PATH, os.X_OK), "lib/huddle-rotate.sh must be executable"
+    env = os.environ.copy()
+    env.update(huddle_test_env(repo))
+    env["PATH"] = f"{repo / 'bin'}{os.pathsep}{env['PATH']}"
+    env["BD_LOG"] = str(repo / "bd.log")
+    env["BD_SHOW_JSON"] = str(repo / "root_show.json")
+    proc = subprocess.run(
+        [str(ROTATE_PATH)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+    assert "NEW_TODAY=" in proc.stdout
