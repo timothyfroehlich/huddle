@@ -9,9 +9,10 @@
 #   4. Atomically update root notes JSON with new pointers
 #   5. Post "→ continued in <new-bead>" comments on old beads (best-effort)
 #   6. Print phase-B handoff variables to stdout
+#   7. Cursor hygiene + stale session-names.json pruning (best-effort, silent)
 #
-# Phase B (LLM summarization, old-bead archiving, closing, name-prune) is
-# performed by the dispatching subagent after reading phase A stdout.
+# Phase B (LLM summarization, old-bead archiving, closing) is performed by the
+# dispatching subagent after reading phase A stdout.
 # Dispatch template: the plugin's skills/huddle/SKILL.md §rotation.
 #
 # Crash-safety: steps 1-4 are the "make consistent" path. If the process dies
@@ -20,12 +21,14 @@
 # can back-fill it before proceeding with the current rotation.
 #
 # Usage:
-#   output=$(bash <huddle>/lib/huddle-rotate.sh)
+#   <huddle>/lib/huddle-rotate.sh
 #   # parse key=value lines:
-#   OLD_TODAY_ID=$(printf '%s\n' "$output" | grep '^OLD_TODAY=' | cut -d= -f2-)
-#   OLD_MONTHLY_ID=$(printf '%s\n' "$output" | grep '^OLD_MONTHLY=' | cut -d= -f2-)
-#   NEW_TODAY_ID=$(printf '%s\n' "$output" | grep '^NEW_TODAY=' | cut -d= -f2-)
-#   NEW_MONTHLY_ID=$(printf '%s\n' "$output" | grep '^NEW_MONTHLY=' | cut -d= -f2-)
+#   #   OLD_TODAY=<id>
+#   #   OLD_MONTHLY=<id>  (only when month rolled)
+#   #   OLD_MONTH=<YYYY-MM>  (only when month rolled)
+#   #   NEW_TODAY=<id>
+#   #   NEW_MONTHLY=<id>
+#   #   ROTATION_DATE=<YYYY-MM-DD>
 #
 # Exits 0 with no output if rotation is not needed (peer already rotated).
 
@@ -308,7 +311,7 @@ if [[ "$DOLT_MODE" != "server" ]]; then
 fi
 huddle_reconcile_today || true
 
-# --- Cursor hygiene (best-effort, fail-open) ---
+# --- Cursor hygiene & stale session-name pruning (best-effort, fail-open) ---
 # Rotation is the natural once-a-day sweep point. Drop poll cursors not touched
 # in ~14 days (worktrees long gone — 135 had accumulated) and any leftover
 # session-names prune backups. Never fatal; a failure here must not fail rotation.
@@ -318,3 +321,202 @@ find "$STATE_DIR" -maxdepth 1 -name 'session-names.json.pre-prune-*' -type f -de
 # faster than poll cursors. A session outliving a day is already unusual; two
 # days is a safe floor for "that conversation is over".
 find "$STATE_DIR" -maxdepth 1 -name 'nudged-*' -type f -mtime +2 -delete 2>/dev/null || true
+
+# Prune stale entries from machine-local session-names.json (§8.4).
+# Scans huddle dailies and monthlies within `stale_name_cutoff_days` (default 14)
+# for sign-offs matching "—<name>" or "—Claude-<name>" and atomically evicts
+# unmatched entries. Fails open on any bd/parse error so a transient outage
+# never wipes active registrations; silent on stdout to preserve Phase A's
+# key=value (or empty no-op) output contract.
+prune_stale_session_names() {
+  local names_json="$STATE_DIR/session-names.json"
+  [[ -f "$names_json" ]] || return 0
+
+  python3 - "$STATE_DIR" "$ROOT_ID" <<'PY' >/dev/null 2>&1 || true
+import datetime
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+state_dir = Path(sys.argv[1])
+root_id = sys.argv[2]
+names_path = state_dir / "session-names.json"
+
+try:
+    initial_map = json.loads(names_path.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+
+if not isinstance(initial_map, dict) or not initial_map:
+    sys.exit(0)
+
+
+def run_bd_json(args: list[str]) -> tuple[bool, object]:
+    try:
+        proc = subprocess.run(
+            ["bd", *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return False, None
+    if proc.returncode != 0:
+        return False, None
+    raw = proc.stdout.strip()
+    if not raw:
+        return False, None
+    try:
+        return True, json.loads(raw)
+    except json.JSONDecodeError:
+        return False, None
+
+
+cutoff_days = 14
+ok_root, root_data = run_bd_json(["show", root_id, "--json"])
+if ok_root and isinstance(root_data, list) and root_data and isinstance(root_data[0], dict):
+    notes_raw = root_data[0].get("notes")
+    if isinstance(notes_raw, str) and notes_raw.strip():
+        try:
+            notes_obj = json.loads(notes_raw)
+            if isinstance(notes_obj, dict):
+                val = notes_obj.get("settings", {}).get("stale_name_cutoff_days")
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 1:
+                    cutoff_days = val
+        except json.JSONDecodeError:
+            pass
+
+ok_children, children = run_bd_json(["children", root_id, "--json"])
+if not ok_children or not isinstance(children, list):
+    sys.exit(0)
+
+today = datetime.date.today()
+cutoff_date = today - datetime.timedelta(days=cutoff_days)
+cutoff_iso = cutoff_date.isoformat()
+cutoff_month = cutoff_date.strftime("%Y-%m")
+
+daily_re = re.compile(r"^Huddle daily (\d{4}-\d{2}-\d{2})$")
+monthly_re = re.compile(r"^Huddle monthly (\d{4}-\d{2})$")
+
+in_window: list[dict[str, object]] = []
+for child in children:
+    if not isinstance(child, dict):
+        continue
+    title = child.get("title")
+    if not isinstance(title, str):
+        continue
+    dm = daily_re.match(title)
+    if dm and dm.group(1) >= cutoff_iso:
+        in_window.append(child)
+        continue
+    mm = monthly_re.match(title)
+    if mm and mm.group(1) >= cutoff_month:
+        in_window.append(child)
+
+# Fail-safe: a real rotated huddle always has at least today's daily bead in
+# the window. Never evict if bd children returned no in-window beads.
+if not in_window:
+    sys.exit(0)
+
+corpus_chunks: list[str] = []
+for bead in in_window:
+    desc = bead.get("description")
+    if isinstance(desc, str) and desc:
+        corpus_chunks.append(desc)
+
+    notes = bead.get("notes")
+    has_notes = isinstance(notes, str) and bool(notes.strip())
+    if has_notes:
+        corpus_chunks.append(notes)
+        try:
+            archived = json.loads(notes)
+        except json.JSONDecodeError:
+            archived = None
+        if isinstance(archived, list):
+            for entry in archived:
+                if isinstance(entry, dict):
+                    text = entry.get("text")
+                    if isinstance(text, str) and text:
+                        corpus_chunks.append(text)
+
+    status = bead.get("status")
+    bid = bead.get("id")
+    if isinstance(bid, str) and bid and (status != "closed" or not has_notes):
+        ok_comments, comments = run_bd_json(["comments", bid, "--json"])
+        if not ok_comments:
+            # Fail-safe: abort prune if live comments cannot be read.
+            sys.exit(0)
+        if comments is None:
+            comments = []
+        if not isinstance(comments, list):
+            sys.exit(0)
+        for comment in comments:
+            if isinstance(comment, dict):
+                text = comment.get("text")
+                if isinstance(text, str) and text:
+                    corpus_chunks.append(text)
+
+corpus = "\n".join(corpus_chunks)
+
+evict: dict[str, str] = {}
+for sid, name in initial_map.items():
+    if not isinstance(sid, str) or not isinstance(name, str) or not name:
+        continue
+    pattern = re.compile(rf"—(?:Claude-)?{re.escape(name)}(?![A-Za-z0-9_-])")
+    if not pattern.search(corpus):
+        evict[sid] = name
+
+if not evict:
+    sys.exit(0)
+
+# Re-read right before writing so concurrent registrations during the scan
+# are preserved untouched.
+try:
+    latest_mode = stat.S_IMODE(names_path.stat().st_mode)
+    latest_map = json.loads(names_path.read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+
+if not isinstance(latest_map, dict):
+    sys.exit(0)
+
+pruned = {
+    sid: val
+    for sid, val in latest_map.items()
+    if not (sid in evict and val == evict[sid])
+}
+
+if pruned == latest_map:
+    sys.exit(0)
+
+tmp_path: str | None = None
+try:
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=state_dir,
+        prefix="session-names.json.tmp.",
+        delete=False,
+    ) as fh:
+        tmp_path = fh.name
+        json.dump(pruned, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp_path, latest_mode)
+    os.replace(tmp_path, names_path)
+    tmp_path = None
+finally:
+    if tmp_path is not None:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+PY
+}
+
+prune_stale_session_names || true

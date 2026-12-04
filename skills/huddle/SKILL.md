@@ -189,12 +189,15 @@ Agent({
   prompt: `
 You are the huddle rotation subagent. Your job is to rotate the daily coordination bead.
 
-**Phase A — run the shell script:**
+**Phase A — run the rotation script directly:**
 
-  output=$(bash ~/Code/huddle/lib/huddle-rotate.sh)
-  echo "$output"
+Run this exact command directly (no bash wrapper, no output=$(...) command
+substitution) so harness command allowlists can auto-approve this script alone
+without approving generic bash or python3:
 
-Parse the output for key=value lines:
+  ~/Code/huddle/lib/huddle-rotate.sh
+
+Parse stdout for key=value lines:
 - OLD_TODAY=<id>       — yesterday's daily bead to summarize + close
 - OLD_MONTHLY=<id>     — last month's monthly bead (only present if month rolled)
 - OLD_MONTH=<name>     — the month label (e.g. "2026-05") of the old monthly
@@ -202,10 +205,18 @@ Parse the output for key=value lines:
 - NEW_MONTHLY=<id>     — current monthly bead
 - ROTATION_DATE=<date> — the rotation date
 
+Phase A also prunes stale entries from the machine-local session-names.json
+(14-day cutoff, §8.4) alongside cursor hygiene. Do not edit session-names.json
+in Phase B.
+
 If the script exits 0 with no output, a peer already rotated — exit immediately
 with "No-op: peer rotated first."
 
 **Phase B — LLM summarization (only if OLD_TODAY is present):**
+
+Run bd comments, bd update, and bd close directly as individual shell commands
+— do NOT wrap them in an inline python3 heredoc or script (keeps bd cleanly
+prefix-allowable).
 
 1. Fetch OLD_TODAY's comments:
      bd comments <OLD_TODAY> --json
@@ -226,16 +237,6 @@ with "No-op: peer rotated first."
    a. Read OLD_MONTHLY's comments or collect recent daily descriptions for that month
    b. Write monthly rollup summary into OLD_MONTHLY's description
    c. Close OLD_MONTHLY: bd close <OLD_MONTHLY>
-
-6. Prune stale session names (§8.4 of the design spec):
-   a. Resolve the state directory with
-      `source ~/Code/huddle/lib/huddle-lib.sh; huddle_state_dir`, then read its
-      session-names.json
-   b. For each {session_id: name} entry, scan the last 14 days of huddle content
-      (today's bead + recent daily archives + monthly summaries) for sign-offs
-      matching "—<name>" or "—Claude-<name>"
-   c. Evict entries with no match in 14 days
-   d. Atomically write the pruned map back to that session-names.json
 
 After phase B, report: "Rotation complete. OLD_TODAY=<id> closed. NEW_TODAY=<id> active."
 `,
