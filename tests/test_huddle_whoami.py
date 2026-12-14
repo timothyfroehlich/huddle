@@ -306,7 +306,10 @@ def test_rebinding_a_registered_session_is_refused(repo: Path) -> None:
 def test_rebind_refusal_names_the_force_escape(repo: Path) -> None:
     run(repo, "register", "Claude-Orchestrator", SID)
     _, _, err = run(repo, "register", "Claude-Renamed", SID)
-    assert f"register --force Claude-Renamed {SID}" in err
+    assert re.search(
+        rf"\n  \S+/huddle-whoami\.sh register --force Claude-Renamed {SID}\n", err
+    ), err
+    assert "bash " not in err
 
 
 def test_force_rebinds_and_says_so(repo: Path) -> None:
@@ -708,7 +711,8 @@ def test_missing_session_id_still_shows_usage(repo: Path) -> None:
     # The directory resolves at runtime — the huddle ships as a plugin and each
     # harness installs it somewhere different — so assert the shape, not a path.
     assert "To get the discovered session_id, run:" in err
-    assert re.search(r"\n  bash \S+/huddle-whoami\.sh discover\n", err), err
+    assert re.search(r"\n  \S+/huddle-whoami\.sh discover\n", err), err
+    assert "bash " not in err
     assert "discover  to get" not in err
 
 
@@ -743,3 +747,21 @@ def test_whoami_and_list_are_unaffected(repo: Path) -> None:
     rc, out, _ = run(repo, "list")
     assert rc == 0
     assert out.splitlines() == [f"Claude-Alpha\t{SID}", f"Claude-Beta\t{OTHER_SID}"]
+
+
+def test_whoami_script_is_directly_executable(repo: Path) -> None:
+    """Notices invoke huddle-whoami.sh directly (no `bash` wrapper) so harness
+    allowlists can approve the script path without approving generic `bash`."""
+    assert os.access(SCRIPT, os.X_OK), "lib/huddle-whoami.sh must be executable"
+    proc = subprocess.run(
+        [str(SCRIPT), "register", "Claude-DirectExec", SID],
+        cwd=repo,
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            **huddle_test_env(repo),
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert names(repo) == {SID: "Claude-DirectExec"}

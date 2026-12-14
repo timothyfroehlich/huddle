@@ -49,7 +49,7 @@
 # unprefixed registrations.
 #
 # To register a session→name mapping:
-#   bash <huddle>/lib/huddle-whoami.sh register <Name> <session_id>
+#   <huddle>/lib/huddle-whoami.sh register <Name> <session_id>
 #
 # Backward compat: also accepts the $CLAUDE_AGENT_NAME env var (the original
 # activation scheme); harnesses other than Claude Code should pass session_id

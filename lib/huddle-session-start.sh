@@ -101,9 +101,9 @@ herdr_workspace_label() {
   [[ -n "${HERDR_WORKSPACE_ID:-}" ]] || return 0
   command -v herdr >/dev/null 2>&1 || return 0
   if command -v timeout >/dev/null 2>&1; then
-    timeout_bin=timeout
+    timeout_bin="timeout"
   elif command -v gtimeout >/dev/null 2>&1; then
-    timeout_bin=gtimeout
+    timeout_bin="gtimeout"
   else
     return 0
   fi
@@ -348,7 +348,7 @@ if [[ "$SOURCE" == "compact" ]]; then
   else
     # shellcheck disable=SC2016  # backticks are literal Markdown
     printf 'This session (`%s`) is not registered in the huddle. Register with:\n' "$SESSION_ID"
-    printf '    bash %s/huddle-whoami.sh register <Harness>-<Topic> %s\n\n' "$HUDDLE_LIB_DIR" "$SESSION_ID"
+    printf '    %s/huddle-whoami.sh register <Harness>-<Topic> %s\n\n' "$HUDDLE_LIB_DIR" "$SESSION_ID"
   fi
   emit_work_digest
   exit 0
@@ -360,7 +360,7 @@ if [[ -n "$NAME" ]]; then
   printf 'Your session_id: `%s`\n' "$SESSION_ID"
   printf 'Registered as: **%s** (self-filter active for your own posts)\n\n' "$NAME"
   printf 'If this scrolls out of context later, recall your name with:\n'
-  printf '    bash %s/huddle-whoami.sh whoami %s\n\n' "$HUDDLE_LIB_DIR" "$SESSION_ID"
+  printf '    %s/huddle-whoami.sh whoami %s\n\n' "$HUDDLE_LIB_DIR" "$SESSION_ID"
   # Resolve today_bead_id for the copy-paste command (fail-open: fall back to placeholder)
   _TODAY_ID_REG=$(huddle_today_bead_id "$ROOT_ID" "$ROOT_JSON" 2>/dev/null) || _TODAY_ID_REG="<today-bead-id>"
   [[ -n "$_TODAY_ID_REG" ]] || _TODAY_ID_REG="<today-bead-id>"
@@ -440,7 +440,7 @@ else
   printf 'Format: <Harness>-<Topic>, CamelCase, ASCII letters/digits/hyphens/underscores, under ~30 chars.\n'
   printf 'The harness prefix lets the user see "two Claudes and one Antigravity are running."\n\n'
   printf 'Register with:\n'
-  printf '    bash %s/huddle-whoami.sh register <YourName> %s\n\n' "$HUDDLE_LIB_DIR" "$SESSION_ID"
+  printf '    %s/huddle-whoami.sh register <YourName> %s\n\n' "$HUDDLE_LIB_DIR" "$SESSION_ID"
   printf 'If the name is taken, the helper suggests variations.\n\n'
   if [[ "$HARNESS" != "Codex" ]]; then
     printf 'THEN, IF YOUR HARNESS HAS A SESSION-RENAME COMMAND, ask the user to run it with this\n'

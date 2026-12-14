@@ -175,8 +175,9 @@ discover_session_id() {
 # falls back to the harness-agnostic rebind guard in `register`.
 
 # The literal that must appear in the caller's recorded command. Every
-# documented invocation is `bash <huddle>/lib/huddle-whoami.sh …` typed by the
-# agent, so the script's filename is in the command string verbatim.
+# documented invocation is `<huddle>/lib/huddle-whoami.sh …` (or with an
+# optional `bash`/`sh` wrapper) typed by the agent, so the script's filename
+# is in the command string verbatim.
 WHOAMI_SIGNATURE=$(basename "$0")
 
 # Regex for a command that RUNS this script, as opposed to one that merely
@@ -421,7 +422,7 @@ case "$cmd" in
       printf 'Usage: huddle-whoami.sh register [--force] NAME SESSION_ID\n' >&2
       printf 'SESSION_ID is required — the heuristic is unreliable when multiple sessions are active.\n' >&2
       printf 'To get the discovered session_id, run:\n' >&2
-      printf '  bash %s/huddle-whoami.sh discover\n' "$HUDDLE_LIB_DIR" >&2
+      printf '  %s/huddle-whoami.sh discover\n' "$HUDDLE_LIB_DIR" >&2
       exit 1
     fi
     # Reject duplicate names: if any OTHER session_id already owns this name,
@@ -449,7 +450,7 @@ case "$cmd" in
       printf 'If you were handed this session_id by another agent, it is almost\n' >&2
       printf 'certainly NOT yours — do not register; sign your huddle posts instead.\n\n' >&2
       printf 'If this really is your own session and you mean to rename it:\n' >&2
-      printf '  bash %s/huddle-whoami.sh register --force %s %s\n' "$HUDDLE_LIB_DIR" "$name" "$sid" >&2
+      printf '  %s/huddle-whoami.sh register --force %s %s\n' "$HUDDLE_LIB_DIR" "$name" "$sid" >&2
       exit 1
     fi
     tmp=$(mktemp "${NAMES_JSON}.tmp.XXXXXX")

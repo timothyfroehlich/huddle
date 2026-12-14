@@ -14,7 +14,7 @@
           {
             "type": "command",
             "command": "node ./lib/huddle-antigravity-adapter.cjs post-tool",
-            "timeout": 5
+            "timeout": 10
           }
         ]
       }

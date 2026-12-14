@@ -9,7 +9,11 @@
 #
 # Supported tool shapes:
 #   1. Bash: command matches `gh pr create` and stdout contains a /pull/N URL.
-#   2. MCP:  tool_name == mcp__github__create_pull_request, response has .number/.html_url/.title.
+#   2. MCP:  tool_name == mcp__github__create_pull_request (or eager mcp_*create_pull_request),
+#            response has .number/.html_url/.title.
+#   3. Antigravity (via huddle-antigravity-adapter.cjs): tool_name is `run_command`
+#            (CommandLine invokes `gh pr create`) or `call_mcp_tool` (github
+#            create_pull_request), with adapter-resolved response .number/.html_url/.title.
 #
 # Dedup: skips posting if today's bead comments already mention "PR #N" (word-bounded).
 #
@@ -48,39 +52,68 @@ fi
 # all safe). STX avoids bash's IFS whitespace-collapsing on empty fields.
 # Fields: tool_name STX tool_cmd STX pr_number STX pr_title STX resp_output
 # Any parse failure → five STX → all variables empty → exit 0 at case statement.
-_PARSED=$(printf '%s' "$INPUT" | python3 -c "
-import sys, json
+_PARSED=$(printf '%s' "$INPUT" | python3 -c '
+import sys, json, re
 SEP = chr(2)  # STX — non-whitespace, not in JSON values
+GH_PR_CREATE_RE = re.compile(
+    r"(?:^|[;&|\n(])\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:\x27[^\x27]*\x27|\"[^\"]*\"|\S*)\s+)*(?:\S*/)?gh\s+(?:(?:-R|--repo)(?:\s+|=)\S+\s+)?pr\s+create(?:\s|$)"
+)
 try:
     d = json.load(sys.stdin)
-    tool_name = d.get('tool_name') or ''
-    tool_input = d.get('tool_input') or {}
-    tool_cmd = tool_input.get('command') or '' if isinstance(tool_input, dict) else ''
-    resp = d.get('tool_response') or {}
+    if str(d.get("error") or "").strip():
+        raise ValueError("tool failed")
+    tool_name = d.get("tool_name") or ""
+    tool_input = d.get("tool_input") or {}
+    tool_cmd = tool_input.get("command") or "" if isinstance(tool_input, dict) else ""
+    resp = d.get("tool_response") or {}
 
-    pr_number = ''
-    pr_title = ''
-    resp_output = ''
+    pr_number = ""
+    pr_title = ""
+    resp_output = ""
 
-    if tool_name == 'mcp__github__create_pull_request':
-        if isinstance(resp, str):
+    def extract_resolved(r):
+        if isinstance(r, str):
             try:
-                resp = json.loads(resp)
+                r = json.loads(r)
             except Exception:
-                resp = {}
+                r = {}
+        if isinstance(r, dict):
+            num = str(r.get("number") or r.get("pullRequest", {}).get("number") or "").strip()
+            title = str(r.get("title") or r.get("pullRequest", {}).get("title") or "")
+            title = " ".join(title.splitlines()).strip()
+            return num, title
+        return "", ""
+
+    if tool_name == "mcp__github__create_pull_request" or (
+        tool_name.lower().startswith("mcp_") and tool_name.lower().endswith("create_pull_request")
+    ):
+        pr_number, pr_title = extract_resolved(resp)
+    elif tool_name == "run_command":
+        cmd = ""
+        if isinstance(tool_input, dict):
+            cmd = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
+        if cmd and GH_PR_CREATE_RE.search(cmd):
+            pr_number, pr_title = extract_resolved(resp)
+        tool_cmd = ""
+    elif tool_name == "call_mcp_tool":
+        server_name = ""
+        mcp_tool = ""
+        if isinstance(tool_input, dict):
+            server_name = str(tool_input.get("ServerName") or tool_input.get("serverName") or "")
+            mcp_tool = str(tool_input.get("ToolName") or tool_input.get("toolName") or "")
+        if mcp_tool == "create_pull_request" and "github" in server_name.lower():
+            pr_number, pr_title = extract_resolved(resp)
+        tool_cmd = ""
+    elif tool_name == "Bash":
         if isinstance(resp, dict):
-            pr_number = str(resp.get('number') or resp.get('pullRequest', {}).get('number') or '')
-            pr_title = str(resp.get('title') or resp.get('pullRequest', {}).get('title') or '')
-    elif tool_name == 'Bash':
-        if isinstance(resp, dict):
-            resp_output = str(resp.get('output') or resp.get('stdout') or '')
+            resp_output = str(resp.get("output") or resp.get("stdout") or "")
         elif resp is not None:
             resp_output = str(resp)
 
     print(SEP.join([tool_name, tool_cmd, pr_number, pr_title, resp_output]))
 except Exception:
-    print(SEP.join(['', '', '', '', '']))
-" 2>/dev/null) || exit 0
+    print(SEP.join(["", "", "", "", ""]))
+' 2>/dev/null) || exit 0
 
 # Use STX (\x02) as IFS — it is a non-whitespace byte, so bash `read` treats
 # consecutive STX chars as separate empty fields (no collapsing).
@@ -94,8 +127,8 @@ IFS="$OLD_IFS"
 
 # --- CHEAP EARLY-EXIT: bail unless this is a PR create ---
 case "$TOOL_NAME" in
-  mcp__github__create_pull_request)
-    # MCP path — PR_NUMBER and PR_TITLE already populated above
+  mcp__github__create_pull_request|mcp_*create_pull_request|run_command|call_mcp_tool)
+    # MCP / Antigravity path — PR_NUMBER and PR_TITLE already populated above
     ;;
   Bash)
     # Only proceed if the command looks like `gh pr create`

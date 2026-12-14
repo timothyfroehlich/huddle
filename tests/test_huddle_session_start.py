@@ -376,6 +376,13 @@ def test_no_rotation_emits_registration_block_only(repo: Path) -> None:
     assert ROTATION_MARKER not in out
     assert REGISTRATION_MARKER in out
     assert SESSION_ID in out
+    # Direct executable path (no `bash` wrapper) so harness allowlists can
+    # approve huddle-whoami.sh without approving arbitrary `bash` invocations.
+    assert (
+        f"    {HOOK_PATH.parent}/huddle-whoami.sh register <YourName> {SESSION_ID}"
+        in out
+    )
+    assert f"bash {HOOK_PATH.parent}/huddle-whoami.sh" not in out
 
 
 def test_no_rotation_emits_identity_block_for_registered_session(
@@ -386,6 +393,8 @@ def test_no_rotation_emits_identity_block_for_registered_session(
     assert rc == 0, err
     assert ROTATION_MARKER not in out
     assert "Registered as: **Claude-HuddleFix**" in out
+    assert f"    {HOOK_PATH.parent}/huddle-whoami.sh whoami {SESSION_ID}" in out
+    assert f"bash {HOOK_PATH.parent}/huddle-whoami.sh" not in out
     # Today's daily resolves, so the kickoff command names it.
     assert TODAY_DAILY_ID in out
     assert "## Huddle recent activity" in out
@@ -419,6 +428,11 @@ def test_compact_prompts_an_unregistered_session_to_register(repo: Path) -> None
     assert rc == 0, err
     assert "not registered in the huddle" in out
     assert SESSION_ID in out
+    assert (
+        f"    {HOOK_PATH.parent}/huddle-whoami.sh register <Harness>-<Topic> {SESSION_ID}"
+        in out
+    )
+    assert f"bash {HOOK_PATH.parent}/huddle-whoami.sh" not in out
     assert REGISTRATION_MARKER not in out
 
 

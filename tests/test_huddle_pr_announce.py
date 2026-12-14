@@ -416,3 +416,111 @@ class TestEarlyExit:
         rc, stdout, _ = run_hook(payload)
         assert rc == 0
         assert stdout == ""
+
+
+class TestAntigravityPrCreatePayload:
+    """Normalized payloads produced by huddle-antigravity-adapter.cjs."""
+
+    def test_run_command_gh_pr_create_announces(self) -> None:
+        payload = {
+            "session_id": "anti-session",
+            "transcript_path": "/tmp/anti.jsonl",
+            "cwd": "/tmp/project",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "run_command",
+            "tool_input": {
+                "CommandLine": "cd /repo\ngh pr create --title 'feat: parity (PP-ag1)'"
+            },
+            "tool_response": {
+                "number": 77,
+                "title": "feat: parity (PP-ag1)",
+                "html_url": "https://github.com/timothyfroehlich/PinPoint/pull/77",
+            },
+        }
+        rc, stdout, stderr = run_hook(payload)
+        assert rc == 0, f"Hook exited {rc}; stderr={stderr!r}"
+        assert (
+            stdout.strip()
+            == "Opened PR #77 (PP-ag1): feat: parity (PP-ag1). —huddle-auto"
+        )
+
+    def test_call_mcp_tool_github_create_pr_announces(self) -> None:
+        payload = {
+            "session_id": "anti-session",
+            "transcript_path": "/tmp/anti.jsonl",
+            "cwd": "/tmp/project",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "call_mcp_tool",
+            "tool_input": {
+                "ServerName": "github",
+                "ToolName": "create_pull_request",
+                "Arguments": {"head": "feat/x", "base": "main"},
+            },
+            "tool_response": {
+                "number": 88,
+                "title": "feat: mcp parity (PP-ag2)",
+                "html_url": "https://github.com/timothyfroehlich/PinPoint/pull/88",
+            },
+        }
+        rc, stdout, stderr = run_hook(payload)
+        assert rc == 0, f"Hook exited {rc}; stderr={stderr!r}"
+        assert (
+            stdout.strip()
+            == "Opened PR #88 (PP-ag2): feat: mcp parity (PP-ag2). —huddle-auto"
+        )
+
+    def test_eager_mcp_create_pr_announces(self) -> None:
+        payload = {
+            "session_id": "anti-session",
+            "transcript_path": "/tmp/anti.jsonl",
+            "cwd": "/tmp/project",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "mcp_github_create_pull_request",
+            "tool_input": {"head": "feat/eager", "base": "main"},
+            "tool_response": {
+                "number": 91,
+                "title": "fix: eager tool (PP-ag3)",
+                "html_url": "https://github.com/timothyfroehlich/PinPoint/pull/91",
+            },
+        }
+        rc, stdout, stderr = run_hook(payload)
+        assert rc == 0, f"Hook exited {rc}; stderr={stderr!r}"
+        assert (
+            stdout.strip()
+            == "Opened PR #91 (PP-ag3): fix: eager tool (PP-ag3). —huddle-auto"
+        )
+
+    def test_error_field_skips_announcement(self) -> None:
+        payload = {
+            "session_id": "anti-session",
+            "hook_event_name": "PostToolUse",
+            "error": "exit status 1",
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": "gh pr create --fill"},
+            "tool_response": {"number": 77, "title": "should not post"},
+        }
+        rc, stdout, _ = run_hook(payload)
+        assert rc == 0
+        assert stdout == ""
+
+    def test_non_pr_run_command_and_call_mcp_tool_skip(self) -> None:
+        for payload in (
+            {
+                "tool_name": "run_command",
+                "tool_input": {"CommandLine": "git status"},
+                "tool_response": {"number": 77, "title": "ignored"},
+            },
+            {
+                "tool_name": "call_mcp_tool",
+                "tool_input": {"ServerName": "github", "ToolName": "list_issues"},
+                "tool_response": {"number": 77, "title": "ignored"},
+            },
+            {
+                "tool_name": "call_mcp_tool",
+                "tool_input": {"ServerName": "other", "ToolName": "create_pull_request"},
+                "tool_response": {"number": 77, "title": "ignored"},
+            },
+        ):
+            rc, stdout, _ = run_hook(payload)
+            assert rc == 0
+            assert stdout == ""
