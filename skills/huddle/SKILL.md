@@ -305,7 +305,7 @@ by rotation, so signing that text does not make it a Huddle post.
 
 **Two events are auto-posted — you don't need to post these manually:**
 
-- **Merge** (`~/Code/huddle/lib/huddle-service.sh`, `leader` role): after the next service fetch observes a squash merge, it posts `Merged PR #N: title` exactly once. The first run baselines without replay; a failed post retains the cursor for retry.
+- **Merge** (`~/Code/huddle/lib/huddle-service.sh`, `leader` role): after the next service fetch observes a squash merge, it posts `Merged PR #N: title` exactly once and best-effort auto-closes open beads referenced in commit subjects as `(PREFIX-id)` / `(PREFIX-id.n)`. The first run baselines without replay; a failed post retains the cursor for retry.
 - **PR opened** (`~/Code/huddle/lib/huddle-pr-announce.sh` PostToolUse hook): when you open a PR via `gh pr create` (`Bash` / `run_command`) or GitHub MCP (`mcp__github__create_pull_request` / `call_mcp_tool` `create_pull_request`), the hook auto-posts "Opened PR #N (PP-xxx): title." Dedup-safe — re-fires are ignored.
 
 A launchd job runs the service every minute in the `leader` role: it fetches,

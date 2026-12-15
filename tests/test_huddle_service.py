@@ -40,10 +40,14 @@ def service_world(tmp_path: Path) -> dict[str, Path | dict[str, str]]:
     agent_state = tmp_path / "agent-state"
     bin_dir = tmp_path / "bin"
     calls = tmp_path / "bd-calls"
+    close_calls = tmp_path / "bd-close-calls"
+    show_calls = tmp_path / "bd-show-calls"
+    beads_db = tmp_path / "beads.json"
     comments = tmp_path / "comments.json"
     home.mkdir()
     seed.mkdir()
     bin_dir.mkdir()
+    beads_db.write_text("{}")
     comments.write_text("[]")
 
     git("init", "--bare", "-q", "-b", "main", str(origin))
@@ -130,7 +134,19 @@ def service_world(tmp_path: Path) -> dict[str, Path | dict[str, str]]:
         '    case "$2" in\n'
         '      PP-root) printf \'%s\\n\' \'[{"notes":"{\\"today_bead\\":{\\"id\\":\\"PP-today\\"}}"}]\' ;;\n'
         '      PP-today) printf \'[{"id":"PP-today","title":"Huddle daily %s","status":"open"}]\\n\' "$today" ;;\n'
+        "      *)\n"
+        '        printf \'%s\\n\' "$2" >> "$BD_SHOW_CALLS"\n'
+        '        status=$(jq -er --arg id "$2" \'.[$id] // empty\' "$BD_BEADS" 2>/dev/null) || exit 1\n'
+        '        jq -nc --arg id "$2" --arg status "$status" \'[{id: $id, status: $status}]\'\n'
+        "        ;;\n"
         "    esac ;;\n"
+        "  close)\n"
+        '    if [[ "${BD_FAIL_CLOSE:-0}" == 1 || "${BD_FAIL_CLOSE_ID:-}" == "${2:-}" ]]; then\n'
+        "      exit 1\n"
+        "    fi\n"
+        '    jq -nc --arg id "${2:-}" --arg flag "${3:-}" --arg reason "${4:-}" '
+        + "'{id: $id, flag: $flag, reason: $reason}' >> \"$BD_CLOSE_CALLS\"\n"
+        "    ;;\n"
         "  children) printf '[]\\n' ;;\n"
         '  dolt) printf \'%s\\n\' "$*" >> "$BD_SYNC_CALLS" ;;\n'
         "  comments)\n"
@@ -152,6 +168,9 @@ def service_world(tmp_path: Path) -> dict[str, Path | dict[str, str]]:
         "TEST_ORIGIN": str(origin),
         "EXPECTED_BD_CWD": str(root),
         "BD_CALLS": str(calls),
+        "BD_CLOSE_CALLS": str(close_calls),
+        "BD_SHOW_CALLS": str(show_calls),
+        "BD_BEADS": str(beads_db),
         "BD_SYNC_CALLS": str(tmp_path / "bd-sync-calls"),
         "BD_COMMENTS": str(comments),
         "HUDDLE_CONFIG_FILE": str(config),
@@ -165,6 +184,9 @@ def service_world(tmp_path: Path) -> dict[str, Path | dict[str, str]]:
         "seed": seed,
         "state": state,
         "calls": calls,
+        "close_calls": close_calls,
+        "show_calls": show_calls,
+        "beads_db": beads_db,
         "sync_calls": tmp_path / "bd-sync-calls",
         "comments": comments,
         "env": env,
@@ -491,3 +513,261 @@ def test_service_syncs_dolt_even_when_git_fetch_fails(
     assert result.returncode != 0
     calls = Path(service_world["sync_calls"]).read_text().splitlines()
     assert calls == ["dolt push --quiet", "dolt pull --quiet"]
+
+
+def _push_subject(
+    world: dict[str, Path | dict[str, str]], subject: str, content: str
+) -> tuple[str, str]:
+    seed = Path(world["seed"])
+    sha = commit(seed, subject, content)
+    git("push", "-q", "origin", "main", cwd=seed)
+    short_sha = git("rev-parse", "--short", sha, cwd=seed)
+    return sha, short_sha
+
+
+def _set_beads(
+    world: dict[str, Path | dict[str, str]], beads: dict[str, str]
+) -> None:
+    Path(world["beads_db"]).write_text(json.dumps(beads))
+
+
+def _read_close_calls(
+    world: dict[str, Path | dict[str, str]],
+) -> list[dict[str, str]]:
+    path = Path(world["close_calls"])
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def test_leader_auto_closes_open_and_child_beads_on_merged_commits(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    assert run_service(service_world, "leader").returncode == 0
+    _set_beads(
+        service_world,
+        {
+            "PP-qktlu": "open",
+            "PP-th3mj.13": "in_progress",
+        },
+    )
+    _, short_a = _push_subject(
+        service_world,
+        "test(e2e): lower ceilings (PP-qktlu) (#2763)",
+        "three\n",
+    )
+    sha_b, short_b = _push_subject(
+        service_world,
+        "feat(obs): Sentry cron monitor (PP-th3mj.13) (#2765)",
+        "four\n",
+    )
+
+    result = run_service(service_world, "leader")
+    assert result.returncode == 0, result.stderr
+    assert _read_close_calls(service_world) == [
+        {"id": "PP-qktlu", "flag": "--reason", "reason": f"Merged in {short_a}"},
+        {"id": "PP-th3mj.13", "flag": "--reason", "reason": f"Merged in {short_b}"},
+    ]
+    assert Path(service_world["calls"]).read_text().splitlines() == [
+        "Merged PR #2763: test(e2e): lower ceilings (PP-qktlu) —huddle-auto",
+        "Merged PR #2765: feat(obs): Sentry cron monitor (PP-th3mj.13) —huddle-auto",
+    ]
+    cursor = Path(service_world["state"]) / "pinpoint" / "announcement-cursor"
+    assert cursor.read_text().strip() == sha_b
+
+    # Subsequent run with no new commits does not re-close.
+    assert run_service(service_world, "leader").returncode == 0
+    assert len(_read_close_calls(service_world)) == 2
+
+
+def test_leader_auto_closes_multiple_deduped_beads_and_direct_commits(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    assert run_service(service_world, "leader").returncode == 0
+    _set_beads(
+        service_world,
+        {
+            "PP-abc1": "open",
+            "PP-def2.12": "in_progress",
+            "HDDL-xy9.2": "open",
+        },
+    )
+    _, short_a = _push_subject(
+        service_world,
+        "feat: batch change (PP-abc1, PP-def2.12) (PP-abc1) (#2770)",
+        "three\n",
+    )
+    _, short_b = _push_subject(
+        service_world,
+        "fix: direct commit without PR suffix (HDDL-xy9.2)",
+        "four\n",
+    )
+
+    result = run_service(service_world, "leader")
+    assert result.returncode == 0, result.stderr
+    assert _read_close_calls(service_world) == [
+        {"id": "PP-abc1", "flag": "--reason", "reason": f"Merged in {short_a}"},
+        {"id": "PP-def2.12", "flag": "--reason", "reason": f"Merged in {short_a}"},
+        {"id": "HDDL-xy9.2", "flag": "--reason", "reason": f"Merged in {short_b}"},
+    ]
+    assert Path(service_world["calls"]).read_text().splitlines() == [
+        "Merged PR #2770: feat: batch change (PP-abc1, PP-def2.12) (PP-abc1) —huddle-auto",
+    ]
+
+
+def test_leader_skips_closed_unknown_and_non_fatal_close_errors(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    assert run_service(service_world, "leader").returncode == 0
+    _set_beads(
+        service_world,
+        {
+            "PP-closed": "closed",
+            "PP-fail": "open",
+            "PP-open": "open",
+        },
+    )
+    sha, short_sha = _push_subject(
+        service_world,
+        "fix: mixed outcomes (PP-closed, PP-unknown, PP-fail, PP-open) (#2771)",
+        "three\n",
+    )
+
+    result = run_service(service_world, "leader", {"BD_FAIL_CLOSE_ID": "PP-fail"})
+    assert result.returncode == 0, result.stderr
+    assert _read_close_calls(service_world) == [
+        {"id": "PP-open", "flag": "--reason", "reason": f"Merged in {short_sha}"},
+    ]
+    state = Path(service_world["state"]) / "pinpoint"
+    assert (state / "announcement-cursor").read_text().strip() == sha
+    status = json.loads((state / "status.json").read_text())
+    assert status["healthy"] is True
+    log = (state / "service.log").read_text()
+    assert f"failed to auto-close bead PP-fail (merged in {short_sha})" in log
+    assert f"auto-closed bead PP-open (merged in {short_sha})" in log
+
+
+def test_leader_ignores_non_bead_parentheticals(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    assert run_service(service_world, "leader").returncode == 0
+    _set_beads(service_world, {"PP-open": "open"})
+    _push_subject(
+        service_world,
+        "chore(deps-dev): workaround (see PP-open) (DRY-RUN) (#2772)",
+        "three\n",
+    )
+
+    result = run_service(service_world, "leader")
+    assert result.returncode == 0, result.stderr
+    assert _read_close_calls(service_world) == []
+    assert not Path(service_world["show_calls"]).exists()
+
+
+def test_leader_skips_auto_close_when_repo_has_no_beads_dir(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    assert run_service(service_world, "leader").returncode == 0
+    shutil.rmtree(Path(service_world["root"]) / ".beads")
+    _set_beads(service_world, {"PP-open": "open"})
+    sha, _ = _push_subject(
+        service_world,
+        "fix: commit in repo without beads (PP-open)",
+        "three\n",
+    )
+
+    result = run_service(service_world, "leader")
+    assert result.returncode == 0, result.stderr
+    assert _read_close_calls(service_world) == []
+    assert not Path(service_world["show_calls"]).exists()
+    cursor = Path(service_world["state"]) / "pinpoint" / "announcement-cursor"
+    assert cursor.read_text().strip() == sha
+
+
+def test_baseline_and_force_push_do_not_close_historical_beads(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    _set_beads(service_world, {"PP-hist": "open", "PP-rewritten": "open"})
+    _push_subject(
+        service_world,
+        "feat: before baseline (PP-hist) (#43)",
+        "pre-baseline\n",
+    )
+    assert run_service(service_world, "leader").returncode == 0
+    assert _read_close_calls(service_world) == []
+
+    seed = Path(service_world["seed"])
+    git("checkout", "-q", "--orphan", "replacement", cwd=seed)
+    git("rm", "-q", "-f", "file", cwd=seed)
+    commit(seed, "fix: rewritten (PP-rewritten) (#123)", "replacement\n")
+    git("push", "-q", "--force", "origin", "HEAD:main", cwd=seed)
+
+    assert run_service(service_world, "leader").returncode == 0
+    assert _read_close_calls(service_world) == []
+
+
+def test_updater_never_auto_closes_beads(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    _set_beads(service_world, {"PP-open": "open"})
+    assert run_service(service_world, "updater").returncode == 0
+    _push_subject(service_world, "feat: updater test (PP-open) (#2773)", "three\n")
+
+    assert run_service(service_world, "updater").returncode == 0
+    assert _read_close_calls(service_world) == []
+    assert not Path(service_world["show_calls"]).exists()
+
+
+def test_failed_announcement_retries_auto_close_after_recovery(
+    service_world: dict[str, Path | dict[str, str]],
+) -> None:
+    assert run_service(service_world, "leader").returncode == 0
+    _set_beads(service_world, {"PP-retry": "open"})
+    _, short_sha = _push_subject(
+        service_world,
+        "fix: retryable (PP-retry) (#2774)",
+        "three\n",
+    )
+
+    failed = run_service(service_world, "leader", {"BD_FAIL_POST": "1"})
+    assert failed.returncode != 0
+    assert _read_close_calls(service_world) == []
+
+    recovered = run_service(service_world, "leader")
+    assert recovered.returncode == 0, recovered.stderr
+    assert _read_close_calls(service_world) == [
+        {"id": "PP-retry", "flag": "--reason", "reason": f"Merged in {short_sha}"},
+    ]
+
+
+def test_close_beads_helper_is_non_fatal_when_bd_is_absent(
+    service_world: dict[str, Path | dict[str, str]],
+    tmp_path: Path,
+) -> None:
+    root = Path(service_world["root"])
+    state_dir = Path(service_world["state"]) / "pinpoint"
+    minimal_bin = tmp_path / "no-bd-bin"
+    minimal_bin.mkdir()
+    for tool in ("bash", "dirname", "jq", "date", "mkdir"):
+        found = shutil.which(tool)
+        if found:
+            (minimal_bin / tool).symlink_to(found)
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{SERVICE}" && huddle_service_close_beads "$1" "$2" "$3" "$4"',
+            "_",
+            str(root),
+            str(state_dir),
+            "abc1234",
+            "feat: absent bd (PP-open) (#99)",
+        ],
+        env={"PATH": str(minimal_bin), "HOME": str(service_world["home"])},
+        text=True,
+        capture_output=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == ""
+    assert _read_close_calls(service_world) == []
