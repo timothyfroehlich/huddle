@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Fetch registered repositories, fast-forward clean main roots, and optionally
-# announce newly observed squash merges. Intended for launchd/systemd user jobs.
+# announce newly observed squash merges and auto-close referenced beads.
+# Intended for launchd/systemd user jobs.
 set -uo pipefail
 umask 077
 export GIT_TERMINAL_PROMPT=0
@@ -8,7 +9,7 @@ export GIT_HTTP_LOW_SPEED_LIMIT=1000
 export GIT_HTTP_LOW_SPEED_TIME=15
 export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15}"
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd) || exit 1
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || exit 1
 # shellcheck source=huddle-lib.sh disable=SC1091
 source "$SCRIPT_DIR/huddle-lib.sh"
 
@@ -57,8 +58,65 @@ huddle_service_fail() {
   return 1
 }
 
+# Extract deduplicated bead IDs from parenthesized references in a commit
+# subject, e.g. "(PP-xxxx)", "(PP-xxxx.12)", or "(PP-xxxx, PP-yyyy.2)".
+# Only parentheticals consisting exclusively of bead IDs match, avoiding false
+# positives on prose notes like "(see PP-xxxx)" or lowercase commit scopes.
+huddle_service_extract_bead_ids() {
+  local subject="$1" rest next_rest group token seen=""
+  local -a tokens=()
+  local paren_re='\(([^()]+)\)'
+  local group_re='^[[:space:]]*[A-Z]{2,}-[a-z0-9]+(\.[0-9]+)*([[:space:],]+[A-Z]{2,}-[a-z0-9]+(\.[0-9]+)*)*[[:space:]]*$'
+  rest="$subject"
+  while [[ "$rest" =~ $paren_re ]]; do
+    group="${BASH_REMATCH[1]}"
+    next_rest="${rest#*"(${group})"}"
+    [[ "$next_rest" != "$rest" ]] || break
+    rest="$next_rest"
+    if [[ "$group" =~ $group_re ]]; then
+      tokens=()
+      IFS=$' \t,' read -r -a tokens <<<"$group"
+      for token in "${tokens[@]}"; do
+        [[ -n "$token" ]] || continue
+        case " $seen " in
+          *" $token "*) ;;
+          *)
+            seen="${seen:+$seen }$token"
+            printf '%s\n' "$token"
+            ;;
+        esac
+      done
+    fi
+  done
+}
+
+# Best-effort auto-close open beads referenced in a merged commit subject.
+# Non-fatal if .beads/ is absent, bd is unavailable, a bead is unknown or
+# already closed, or bd close returns an error.
+huddle_service_close_beads() {
+  local checkout="$1" state_dir="$2" short_sha="$3" subject="$4"
+  local bead_ids bead_id show_json status
+  [[ -d "$checkout/.beads" ]] || return 0
+  command -v bd >/dev/null 2>&1 || return 0
+  bead_ids=$(huddle_service_extract_bead_ids "$subject")
+  [[ -n "$bead_ids" ]] || return 0
+  while IFS= read -r bead_id; do
+    [[ -n "$bead_id" ]] || continue
+    show_json=$(cd "$checkout" && bd show "$bead_id" --json 2>/dev/null) || continue
+    status=$(printf '%s' "$show_json" \
+      | jq -r '(if type == "array" then .[0] else . end) | select(type == "object") | .status // ""' 2>/dev/null) || continue
+    [[ -n "$status" && "$status" != "closed" ]] || continue
+    if (cd "$checkout" && bd close "$bead_id" --reason "Merged in $short_sha" >/dev/null 2>&1); then
+      huddle_service_log "$state_dir" INFO "auto-closed bead $bead_id (merged in $short_sha)"
+    else
+      huddle_service_log "$state_dir" WARN "failed to auto-close bead $bead_id (merged in $short_sha)"
+    fi
+  done <<<"$bead_ids"
+  return 0
+}
+
 huddle_service_post_merges() {
-  local checkout="$1" state_dir="$2" remote_head="$3" cursor old sha subject pr title today comments existing temp commits
+  local checkout="$1" state_dir="$2" remote_head="$3" cursor old sha short_sha subject pr title today comments existing commits
   cursor="$state_dir/announcement-cursor"
   if [[ ! -f "$cursor" ]]; then
     huddle_service_atomic_line "$cursor" "$remote_head" || return 1
@@ -79,8 +137,8 @@ huddle_service_post_merges() {
   fi
 
   HUDDLE_ANNOUNCEMENT_OUTCOME="unchanged"
-  commits=$(git -C "$checkout" log --first-parent --reverse --format='%H%x1f%s' "$old..$remote_head" 2>/dev/null) || return 1
-  while IFS=$'\037' read -r sha subject; do
+  commits=$(git -C "$checkout" log --first-parent --reverse --format='%H%x1f%h%x1f%s' "$old..$remote_head" 2>/dev/null) || return 1
+  while IFS=$'\037' read -r sha short_sha subject; do
     [[ -n "$sha" ]] || continue
     if [[ "$subject" =~ \ \(#([0-9]+)\)$ ]]; then
       pr="${BASH_REMATCH[1]}"
@@ -95,6 +153,7 @@ huddle_service_post_merges() {
       fi
       HUDDLE_ANNOUNCEMENT_OUTCOME="announced"
     fi
+    huddle_service_close_beads "$checkout" "$state_dir" "$short_sha" "$subject" || true
     huddle_service_atomic_line "$cursor" "$sha" || return 1
   done <<<"$commits"
   return 0
@@ -252,25 +311,27 @@ huddle_service_status() {
   [[ "$failures" -eq 0 ]]
 }
 
-case "${1:-}" in
-  run)
-    shift
-    role=""
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --role) role="${2:-}"; shift 2 ;;
-        *) huddle_service_usage; exit 2 ;;
-      esac
-    done
-    case "$role" in updater|leader) ;; *) huddle_service_usage; exit 2 ;; esac
-    huddle_service_run "$role"
-    ;;
-  status)
-    [[ $# -eq 1 ]] || { huddle_service_usage; exit 2; }
-    huddle_service_status
-    ;;
-  *)
-    huddle_service_usage
-    exit 2
-    ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    run)
+      shift
+      role=""
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --role) role="${2:-}"; shift 2 ;;
+          *) huddle_service_usage; exit 2 ;;
+        esac
+      done
+      case "$role" in updater|leader) ;; *) huddle_service_usage; exit 2 ;; esac
+      huddle_service_run "$role"
+      ;;
+    status)
+      [[ $# -eq 1 ]] || { huddle_service_usage; exit 2; }
+      huddle_service_status
+      ;;
+    *)
+      huddle_service_usage
+      exit 2
+      ;;
+  esac
+fi

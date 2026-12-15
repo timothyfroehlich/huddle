@@ -103,7 +103,7 @@ do_rotation() {
   if [[ "${DOLT_MODE:-embedded}" != "server" ]]; then
     local pull_rc=0 pull_out
     pull_out=$(bd dolt pull 2>&1) || pull_rc=$?
-    if [[ "$pull_rc" -ne 0 ]] && printf '%s' "$pull_out" | grep -qiE 'conflict|operator resolution'; then
+    if [[ "$pull_rc" -ne 0 ]] && grep -qiE 'conflict|operator resolution' <<< "$pull_out"; then
       printf 'huddle-rotate.sh: beads sync has unresolved merge conflicts — refusing to rotate.\n' >&2
       printf 'Rotating now would allocate the daily bead off a possibly-stale child counter and collide across machines (see PP-1d51).\n' >&2
       printf 'Resolve the beads Dolt conflict first (bd dolt pull), then re-run rotation.\n' >&2

@@ -263,4 +263,4 @@ printf '  Today:     %s (%s)\n' "$TODAY_ID" "$TODAY"
 printf '  Monthly:   %s (%s)\n' "$MONTHLY_ID" "$MONTH"
 printf '\nHooks will now use the new bead hierarchy. PP-cvh remains open as historical archive.\n'
 # shellcheck disable=SC2016  # backticks are literal Markdown, not command substitution
-printf 'Run `bash %s/huddle-whoami.sh register <YourName> <session_id>` to register yourself.\n' "$HUDDLE_LIB_DIR"
+printf 'Run `%s/huddle-whoami.sh register <YourName> <session_id>` to register yourself.\n' "$HUDDLE_LIB_DIR"
