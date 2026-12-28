@@ -597,7 +597,7 @@ huddle_reconcile_today() {
     # `bd update` is transactional — a zero exit means the notes were written, so
     # it confirms root now points at the canonical id. On any failure, skip the
     # closes and leave the duplicate open for the next reconcile to collapse.
-    bd update "$root_id" --notes "$new_notes" >/dev/null 2>&1 || return 0
+    bd update "$root_id" --notes "$new_notes" --force >/dev/null 2>&1 || return 0
   fi
 
   # Root now points at the canonical → safe to close every non-canonical dup.

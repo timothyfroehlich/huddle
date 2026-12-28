@@ -156,7 +156,7 @@ notes = {
 print(json.dumps(notes))
 " "$RECOVER_TODAY_ID" "$RECOVER_TODAY_DATE" "$RECOVER_MONTHLY_ID" "$RECOVER_MONTHLY_MONTH" "$NOW")
 
-      bd update "$ROOT_ID" --notes "$RECOVERED_NOTES"
+      bd update "$ROOT_ID" --notes "$RECOVERED_NOTES" --force
 
       printf 'Recovery complete.\n'
       printf '  Root notes were missing/invalid — recovered from existing children.\n'
@@ -246,7 +246,7 @@ notes = {
 print(json.dumps(notes))
 " "$TODAY_ID" "$TODAY" "$MONTHLY_ID" "$MONTH" "$NOW")
 
-bd update "$ROOT_ID" --notes "$NOTES_JSON"
+bd update "$ROOT_ID" --notes "$NOTES_JSON" --force
 
 # --- Write config.json ---
 printf '  Writing config.json...\n'

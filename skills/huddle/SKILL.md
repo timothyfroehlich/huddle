@@ -228,7 +228,7 @@ prefix-allowable).
 
 3. Archive raw comments into OLD_TODAY's notes (JSON array for forensics):
    - Format: [{"author":"...","created_at":"...","text":"..."},...]
-   - Run: bd update <OLD_TODAY> --notes '<json-array>'
+   - Run: bd update <OLD_TODAY> --notes '<json-array>' --force
 
 4. Close OLD_TODAY:
      bd close <OLD_TODAY>
@@ -302,6 +302,9 @@ scripts own the root bead's Notes; monthly Notes are not a posting surface.
 target a Huddle daily, monthly, or root bead during ordinary session work. A
 live update written into daily Notes is invisible to polling and is overwritten
 by rotation, so signing that text does not make it a Huddle post.
+
+Those two deliberate overwrites pass `--force`, which beads 1.4 requires to
+replace non-empty Notes. Don't add it to any other Notes write.
 
 **Two events are auto-posted — you don't need to post these manually:**
 

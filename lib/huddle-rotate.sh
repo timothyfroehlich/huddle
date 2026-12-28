@@ -249,7 +249,9 @@ print(json.dumps(notes))
 " "$new_today_id" "$today" "$new_monthly_id" "$current_month" "$settings" "$now")
 
   # ATOMIC: update root notes — after this the system is consistent
-  bd update "$ROOT_ID" --notes "$new_notes"
+  # --force: replacing the state JSON is deliberate, and bd 1.4 refuses to
+  # overwrite non-empty notes without it.
+  bd update "$ROOT_ID" --notes "$new_notes" --force
 
   # Push the new pointers so peer machines converge fast and don't double-rotate.
   # Fail-open: a transient push failure doesn't abort (pre-push + next sync catch up).
